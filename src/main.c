@@ -319,7 +319,7 @@ static void term_ui(tui *tt, tui_window *w, void *user)
         }
     }
     draw_screen(tt, &term->screen, cw, ch);
-    tui_status(tt, " ~Ctrl+\\ N~ New terminal  ~Ctrl+\\~ Commands  ~Ctrl+\\ Bksp~ Close"
+    tui_status(tt, " ~Ctrl+\\ N~ New Terminal  ~Ctrl+\\~ Commands  ~Ctrl+\\ Bksp~ Close"
                    "  ~Ctrl+]~ Search");
 }
 
@@ -389,7 +389,7 @@ static void desktop_menus(tui *tt)
 
     tui_menu_begin(tt, "~F~ile");
     /* the shortcut is only shown: feed_input handles Ctrl+\ then N */
-    if (tui_menu_item(tt, "~N~ew terminal", "Ctrl+\\ N"))
+    if (tui_menu_item(tt, "~N~ew Terminal", "Ctrl+\\ N"))
     {
         new_terminal();
     }
@@ -441,7 +441,7 @@ static void desktop_ui(tui *tt, tui_window *w, void *user)
     (void)w;
     (void)user;
     desktop_menus(tt);
-    tui_status(tt, " ~Ctrl+\\ N~ New terminal  ~Ctrl+\\~ Commands  ~Ctrl+]~ Search "
+    tui_status(tt, " ~Ctrl+\\ N~ New Terminal  ~Ctrl+\\~ Commands  ~Ctrl+]~ Search "
                    " ~Ctrl+Q~ Quit");
 }
 

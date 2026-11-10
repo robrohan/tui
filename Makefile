@@ -11,10 +11,12 @@ C_ERRS = -Wall -Wextra -Wpedantic \
 
 help:
 	@echo "BSD make builds these directly:"
-	@echo "  tui   - build the plain windowing app, no editor (bin/tui_app)"
+	@echo " ------------------- "
+	@echo "  tui   - build the app (bin/tui)"
 	@echo "  clean - remove build artifacts"
 	@echo "  fmt   - format code"
-	@echo "Any other target (test, test_clang, ...) needs gmake: pkg install gmake"
+	@echo " ------------------- "
+	@echo "Needs gmake: pkg install gmake"
 
 tui:
 	mkdir -p bin
