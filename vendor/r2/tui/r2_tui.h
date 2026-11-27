@@ -54,7 +54,9 @@ CHANGES
     v0.8  mouse (tui_set_mouse, TUI_EV_MOUSE, tui_mouse): menus by click or
           press-drag-release, window focus / move / size / zoom / close,
           widget clicks, the wheel; monochrome mode (tui_set_mono); a chosen
-          menu item blinks before it runs (tui_set_menu_flash); tui_timeout
+          menu item blinks before it runs (tui_set_menu_flash); tui_timeout.
+          A click on a zoomed window's title no longer unzooms it (only a
+          drag does), so double clicking the title zooms back out
     v0.7  windows settle after every key, so keys that arrive together (serial,
           paste, typing ahead) behave like keys typed one at a time
     v0.6  after handling a key or a menu choice a window runs once more, so
@@ -5378,6 +5380,14 @@ extern "C"
                     w = &t->win[t->m_slot];
                     if (t->m_mode == R2__TUI_DRAG_MOVE)
                     {
+                        if (w->zoomed && e.key == TUI_MOUSE_DRAG)
+                        {
+                            r2__tui_unzoom(t, w, 0);
+                            if (t->m_dx >= w->rect.w)
+                                t->m_dx = w->rect.w - 1;
+                        }
+                        if (w->zoomed)
+                            break; /* let go without dragging: a click, it stays zoomed */
                         w->rect.x = e.x - t->m_dx;
                         w->rect.y = e.y - t->m_dy;
                     }
@@ -5468,7 +5478,7 @@ extern "C"
             }
             if (movable)
             {
-                r2__tui_unzoom(t, w, 0);
+                /* a zoomed window comes back to its own size once it is dragged, not on a click */
                 t->m_dx = e.x - w->rect.x;
                 if (t->m_dx >= w->rect.w)
                     t->m_dx = w->rect.w - 1;

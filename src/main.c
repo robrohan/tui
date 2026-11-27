@@ -120,6 +120,8 @@ static int term_open(tui *tt)
         vt_free(&term->screen);
         return -1;
     }
+    /* the slot may have held a terminal before: start with nothing selected */
+    term->sel_on = term->sel_drag = term->mouse_to_app = 0;
     term->used = 1;
     return 0;
 }
