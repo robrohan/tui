@@ -321,6 +321,8 @@ static void full_reset(vt *v)
 {
     set_alt_screen(v, 0);
     v->bracketed_paste = 0;
+    v->mouse_mode = 0;
+    v->mouse_sgr = 0;
     soft_reset(v);
     reset_tabs(v);
     clear_rows(v, 0, v->rows);
@@ -494,8 +496,20 @@ static void set_mode(vt *v, int on)
             case 2004:
                 v->bracketed_paste = (uint8_t)on;
                 break;
+            case 9:    /* X10: presses only */
+            case 1000: /* presses and releases */
+            case 1002: /* and drags with a button held */
+            case 1003: /* and any movement */
+                if (on)
+                    v->mouse_mode = (uint16_t)p;
+                else if (v->mouse_mode == p)
+                    v->mouse_mode = 0;
+                break;
+            case 1006:
+                v->mouse_sgr = (uint8_t)on;
+                break;
             default:
-                break; /* mouse modes and the rest are ignored */
+                break; /* the rest are ignored */
             }
         }
         else if (v->priv == 0 && p == 4)

@@ -116,12 +116,29 @@ static int tui_posix_open(tui_posix *p)
     return 0;
 }
 
-/** Undo tui_posix_open: attributes, cursor, main screen, cooked mode. */
+/* mouse reporting: presses and releases (1000), drags with a button held
+   (1002), as SGR sequences that work past column 223 (1006) */
+#define R2__TUI_POSIX_MOUSE_ON "\033[?1000h\033[?1002h\033[?1006h"
+#define R2__TUI_POSIX_MOUSE_OFF "\033[?1006l\033[?1002l\033[?1000l"
+
+/**
+ * Ask the terminal to send mouse events (r2_tui reads them; see
+ * tui_set_mouse), or stop. While they are on, the terminal's own
+ * click-and-drag selection needs a modifier (Shift in most terminals,
+ * Option / Fn in some macOS ones). tui_posix_close turns them off.
+ */
+static void tui_posix_mouse(int on)
+{
+    tui_posix_write_str(on ? R2__TUI_POSIX_MOUSE_ON : R2__TUI_POSIX_MOUSE_OFF);
+}
+
+/** Undo tui_posix_open: attributes, cursor, mouse, main screen, cooked mode. */
 static void tui_posix_close(tui_posix *p)
 {
     if (!p->open)
         return;
-    tui_posix_write_str(ESC_RESET_ATTRIBUTES ESC_SYNC_END ESC_AUTOWRAP_ON ESC_SHOW_CURSOR ESC_ALT_SCREEN_OFF);
+    tui_posix_write_str(R2__TUI_POSIX_MOUSE_OFF ESC_RESET_ATTRIBUTES ESC_SYNC_END ESC_AUTOWRAP_ON ESC_SHOW_CURSOR
+                        ESC_ALT_SCREEN_OFF);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &p->saved);
     p->open = 0;
 }

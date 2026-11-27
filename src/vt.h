@@ -51,6 +51,8 @@ typedef struct vt
 
     /* modes */
     uint8_t origin, autowrap, insert, cursor_visible, app_cursor, app_keypad, alt_active, bracketed_paste;
+    uint16_t mouse_mode; /* the mouse reporting the program asked for: 0 none, 9, 1000, 1002 or 1003 */
+    uint8_t mouse_sgr;   /* and in SGR form (1006) */
 
     /* parser */
     uint8_t state;

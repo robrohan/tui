@@ -51,6 +51,10 @@ OVERVIEW
     escape sequence.
 
 CHANGES
+    v0.8  mouse (tui_set_mouse, TUI_EV_MOUSE, tui_mouse): menus by click or
+          press-drag-release, window focus / move / size / zoom / close,
+          widget clicks, the wheel; monochrome mode (tui_set_mono); a chosen
+          menu item blinks before it runs (tui_set_menu_flash); tui_timeout
     v0.7  windows settle after every key, so keys that arrive together (serial,
           paste, typing ahead) behave like keys typed one at a time
     v0.6  after handling a key or a menu choice a window runs once more, so
@@ -157,7 +161,19 @@ extern "C"
     {
         TUI_EV_NONE,
         TUI_EV_KEY,
-        TUI_EV_RESIZE /* reply to tui_query_size: x = columns, y = rows */
+        TUI_EV_RESIZE, /* reply to tui_query_size: x = columns, y = rows */
+        TUI_EV_MOUSE   /* key: TUI_MOUSE_*, ch: button, x / y: cell, clicks: 1-3 */
+    };
+
+    /* what a TUI_EV_MOUSE did (in ev.key); ev.ch is the button: 0 left, 1 middle, 2 right */
+    enum
+    {
+        TUI_MOUSE_NONE,
+        TUI_MOUSE_DOWN,
+        TUI_MOUSE_UP,
+        TUI_MOUSE_DRAG, /* moved with a button held */
+        TUI_MOUSE_WHEEL_UP,
+        TUI_MOUSE_WHEEL_DOWN
     };
 
     enum
@@ -191,8 +207,9 @@ extern "C"
         uint8_t type; /* TUI_EV_* */
         uint8_t mods; /* TUI_MOD_* */
         uint16_t key; /* TUI_KEY_* */
-        rune ch;      /* for TUI_KEY_RUNE */
-        int x, y;     /* for TUI_EV_RESIZE */
+        rune ch;      /* for TUI_KEY_RUNE, or the mouse button */
+        int x, y;     /* for TUI_EV_RESIZE and TUI_EV_MOUSE */
+        uint8_t clicks; /* TUI_MOUSE_DOWN: 2 for a double click, 3 for a triple */
     } tui_event;
 
     /* ---------------- window manager types ---------------- */
@@ -254,6 +271,18 @@ extern "C"
 /* commands the palette can list at once */
 #ifndef R2_TUI_PALETTE_MAX
 #define R2_TUI_PALETTE_MAX 128
+#endif
+/* a chosen menu item blinks this many times before it runs (0: no blink); see tui_set_menu_flash */
+#ifndef R2_TUI_FLASH_BLINKS
+#define R2_TUI_FLASH_BLINKS 3
+#endif
+/* how long each half of a blink lasts */
+#ifndef R2_TUI_FLASH_MS
+#define R2_TUI_FLASH_MS 35
+#endif
+/* clicks closer together than this (and on the same cell) count as a double click */
+#ifndef R2_TUI_CLICK_MS
+#define R2_TUI_CLICK_MS 400
 #endif
 
 /* the window's own colour (theme body, or dialog body for dialogs) */
@@ -403,8 +432,10 @@ extern "C"
         int tx, ty;       /* terminal cursor, -1 when unknown */
         int32_t tstyle;   /* terminal SGR state, -1 when unknown */
 
-        /* input */
-        uint8_t in_buf[16];
+        uint8_t mono;     /* no colour: only bold, underline and reverse go out */
+
+        /* input (room for the longest mouse report, ESC [ < b ; x ; y M) */
+        uint8_t in_buf[32];
         uint8_t in_len;
         uint8_t cpr_pending;
         uint32_t in_time;
@@ -464,6 +495,20 @@ extern "C"
         tui_wstate wstate[R2_TUI_STATE_SLOTS];
         uint32_t frame;
         uint8_t mb_kind, ib_fresh;
+        /* a chosen menu item blinking before it runs */
+        uint8_t flash_blinks; /* blinks per choice, 0 for none */
+        uint8_t flash_left;   /* halves of a blink still to show, 0 when not blinking */
+        uint32_t flash_time;  /* when the current half began */
+        /* the mouse */
+        uint8_t mouse_on;
+        uint8_t m_mode;          /* what the held button is doing (R2__TUI_DRAG_*) */
+        uint8_t m_left_title;    /* dragging a menu: the pointer has left the title it opened */
+        uint8_t m_clicks;        /* clicks in a row on one cell */
+        int m_slot;              /* window the button went down in */
+        int m_dx, m_dy;          /* where in that window it was grabbed */
+        int m_down_x, m_down_y;  /* where it went down, inside the window */
+        int m_click_x, m_click_y;
+        uint32_t m_click_time;
         char mb_edit[R2_TUI_INPUT_MAX];
         uint32_t mb_hash;
         char mb_text[R2_TUI_MESSAGE_MAX];
@@ -539,6 +584,28 @@ extern "C"
     R2_TUI_DEF size_t tui_query_size(tui *t, uint8_t *out, size_t cap);
     /** Human readable key name ("Ctrl+Alt+F5", "Shift+Tab", "a") into buf. */
     R2_TUI_DEF void tui_key_name(const tui_event *ev, char *buf, size_t cap);
+    /**
+     * Milliseconds until tui_update needs to run again by itself (a lone
+     * ESC, the command prefix, a menu item blinking), or -1 if nothing is
+     * waiting. Sleep no longer than this between updates.
+     */
+    R2_TUI_DEF int tui_timeout(const tui *t);
+    /**
+     * Monochrome: no colour codes go to the terminal, only bold, underline
+     * and reverse, and the theme marks things with those (selection in
+     * reverse, hot letters underlined). For terminals with colour off, or
+     * when NO_COLOR is set. 0 turns colour back on with the default theme.
+     */
+    R2_TUI_DEF void tui_set_mono(tui *t, int on);
+    /**
+     * Let mouse events in (the terminal has to be sending them: see
+     * tui_posix_mouse). Clicks open menus and choose items, focus, move,
+     * size, zoom (double click the title) and close windows, and press
+     * buttons; the rest reach the window as TUI_EV_MOUSE (see tui_mouse).
+     */
+    R2_TUI_DEF void tui_set_mouse(tui *t, int on);
+    /** Blinks a chosen menu item shows before it runs (0 for none). */
+    R2_TUI_DEF void tui_set_menu_flash(tui *t, int blinks);
 
     /* ---------------- window manager ----------------
 
@@ -572,7 +639,14 @@ extern "C"
     them: F10 or Alt+letter open the menus, Alt+Space the system menu,
     F6 / Shift+F6 cycle windows, Alt+1..9 jump to one, F5 zooms, Ctrl+F5
     moves (arrows) and sizes (Shift+arrows), Alt+F3 closes.
-    ~ marks hot letters in titles and labels: "~F~ile". */
+    ~ marks hot letters in titles and labels: "~F~ile".
+
+    With tui_set_mouse on: click a menu title and then an item, or press on
+    the title, drag and let go on the item. The first click in a window
+    only activates it; drag the title to move, double click it to zoom,
+    [■] closes, the bottom right corner sizes. Buttons, checkboxes, radios,
+    lists and text fields take clicks; lists and scroll views the wheel.
+    Everything else reaches the window's controller through tui_mouse. */
 
     /** Handle input, run the controllers that need it, redraw. 1 if the screen changed. */
     R2_TUI_DEF int tui_update(tui *t, uint32_t now_ms);
@@ -625,6 +699,12 @@ extern "C"
     /** The key this run is for, or 0. Call tui_use_key when you handled it. */
     R2_TUI_DEF const tui_event *tui_key(tui *t);
     R2_TUI_DEF void tui_use_key(tui *t);
+    /**
+     * The mouse event this run is for, or 0; x and y are inside the window
+     * (they can be outside it while a button held down in it drags).
+     * tui_use_key marks it handled too.
+     */
+    R2_TUI_DEF const tui_event *tui_mouse(tui *t);
     /** 1 if this window has focus. */
     R2_TUI_DEF int tui_focused(tui *t);
     /** Status line text while this window has focus (~ marks hot keys). */
@@ -892,6 +972,40 @@ extern "C"
         TUI_STYLE(TUI_BLUE, TUI_CYAN, 0),                          /* scrollbar */
     };
 
+    /* Monochrome (tui_set_mono): the renderer drops the colours, so
+       everything is told apart by attributes alone. Selection is reverse
+       (as on the Apple II's 80-column screen), hot letters are underlined,
+       and disabled items show no hot letter. */
+#define R2__TUI_M(attr) TUI_STYLE(TUI_WHITE, TUI_BLACK, (attr))
+    static const tui_theme r2__tui_theme_mono = {
+        R2__TUI_M(0), 0x2591,                          /* desktop */
+        R2__TUI_M(0),                                  /* menu */
+        R2__TUI_M(TUI_UNDERLINE),                      /* menu_hot */
+        R2__TUI_M(TUI_REVERSE),                        /* menu_sel */
+        R2__TUI_M(TUI_REVERSE | TUI_UNDERLINE),        /* menu_sel_hot */
+        R2__TUI_M(0),                                  /* menu_disabled */
+        R2__TUI_M(0),                                  /* frame */
+        R2__TUI_M(TUI_BOLD),                           /* frame_active */
+        R2__TUI_M(TUI_REVERSE),                        /* frame_move */
+        R2__TUI_M(0),                                  /* body */
+        R2__TUI_M(TUI_BOLD),                           /* dialog_frame */
+        R2__TUI_M(0),                                  /* dialog_body */
+        R2__TUI_M(0),                                  /* status */
+        R2__TUI_M(TUI_UNDERLINE),                      /* status_hot */
+        R2__TUI_M(0),                                  /* button */
+        R2__TUI_M(TUI_REVERSE),                        /* button_focus */
+        R2__TUI_M(TUI_UNDERLINE),                      /* button_hot */
+        R2__TUI_M(TUI_UNDERLINE),                      /* hot */
+        R2__TUI_M(TUI_REVERSE),                        /* focus */
+        R2__TUI_M(TUI_UNDERLINE),                      /* input */
+        R2__TUI_M(TUI_UNDERLINE | TUI_BOLD),           /* input_focus */
+        R2__TUI_M(0),                                  /* list */
+        R2__TUI_M(TUI_UNDERLINE),                      /* list_sel */
+        R2__TUI_M(TUI_REVERSE),                        /* list_sel_focus */
+        R2__TUI_M(0),                                  /* scrollbar */
+    };
+#undef R2__TUI_M
+
     static void r2__tui_blank(tui *t)
     {
         tui_cell blank = TUI_CELL(' ', TUI_STYLE(TUI_WHITE, TUI_BLACK, 0));
@@ -993,6 +1107,8 @@ extern "C"
         t->cur = -1;
         t->menu_act = -1;
         t->mb_owner = -1;
+        t->m_slot = -1;
+        t->flash_blinks = R2_TUI_FLASH_BLINKS;
         tui_set_prefix(t, R2_TUI_PREFIX);
         tui_set_palette_key(t, R2_TUI_PALETTE_KEY);
         return tui_resize(t, cols, rows);
@@ -1275,7 +1391,13 @@ extern "C"
         return n;
     }
 
-    static size_t r2__tui_sgr(uint8_t *out, tui_style s)
+    /* the style as it goes out: without its colours when monochrome */
+    static tui_style r2__tui_out_style(const tui *t, tui_style s)
+    {
+        return t->mono ? TUI_STYLE(0, 0, TUI_STYLE_ATTR(s)) : s;
+    }
+
+    static size_t r2__tui_sgr(uint8_t *out, tui_style s, int colour)
     {
         uint32_t fg = TUI_STYLE_FG(s), bg = TUI_STYLE_BG(s), a = TUI_STYLE_ATTR(s);
         size_t n = r2__tui_puts(out, "\033[0");
@@ -1285,6 +1407,11 @@ extern "C"
             n += r2__tui_puts(out + n, ";4");
         if (a & TUI_REVERSE)
             n += r2__tui_puts(out + n, ";7");
+        if (!colour)
+        {
+            out[n++] = 'm'; /* the terminal's own colours */
+            return n;
+        }
         out[n++] = ';';
         n += r2__tui_putu(out + n, fg < 8 ? 30u + fg : 90u + fg - 8u);
         out[n++] = ';';
@@ -1320,7 +1447,7 @@ extern "C"
         int x = (int)(i % (uint32_t)t->cols), y = (int)(i / (uint32_t)t->cols);
         tui_cell c = t->back[i];
         rune r = TUI_CELL_RUNE(c);
-        tui_style s = TUI_CELL_STYLE(c);
+        tui_style s = r2__tui_out_style(t, TUI_CELL_STYLE(c));
         size_t n = 0;
         int w = r2__tui_is_lead(t, i, x) ? 2 : 1;
 
@@ -1337,7 +1464,7 @@ extern "C"
                 n += r2__tui_cup(out + n, x, y);
         }
         if ((int32_t)s != t->tstyle)
-            n += r2__tui_sgr(out + n, s);
+            n += r2__tui_sgr(out + n, s, !t->mono);
         n += utf8_encode((r == 0 || r == TUI_RUNE_CONT) ? ' ' : r, out + n);
         if (r2__tui_has(t->back_has, i))
             n += utf8_encode(r2__tui_mark(t->back_comb, t->back_ncomb, i), out + n);
@@ -1406,7 +1533,7 @@ extern "C"
             for (size_t k = 0; k < len; k++)
                 out[n + k] = unit[k];
             n += len;
-            t->tstyle = (int32_t)TUI_CELL_STYLE(t->back[i]);
+            t->tstyle = (int32_t)r2__tui_out_style(t, TUI_CELL_STYLE(t->back[i]));
             r2__tui_sync_front(t, i);
             if (advance == 2)
                 r2__tui_sync_front(t, i + 1);
@@ -1464,6 +1591,37 @@ extern "C"
         ev->ch = ch;
         ev->mods = mods;
         ev->x = ev->y = 0;
+        ev->clicks = 0;
+    }
+
+    /* a mouse report: button code b (xterm's: low bits the button, +4 Shift,
+       +8 Alt, +16 Ctrl, +32 moving, +64 wheel), cell x, y from 0 */
+    static void r2__tui_mouse_ev(tui_event *ev, uint32_t b, int x, int y, int up)
+    {
+        uint32_t button = b & 3u;
+        uint8_t mods = (uint8_t)((b & 4u ? TUI_MOD_SHIFT : 0u) | (b & 8u ? TUI_MOD_ALT : 0u) |
+                                 (b & 16u ? TUI_MOD_CTRL : 0u));
+        uint16_t what;
+        if (b & 64u)
+        {
+            if (button > 1u || up)
+                return; /* sideways wheel: nothing uses it */
+            what = button ? TUI_MOUSE_WHEEL_DOWN : TUI_MOUSE_WHEEL_UP;
+            button = 0;
+        }
+        else if (up)
+            what = TUI_MOUSE_UP;
+        else if (button == 3u)
+            return; /* moving with no button held */
+        else if (b & 32u)
+            what = TUI_MOUSE_DRAG;
+        else
+            what = TUI_MOUSE_DOWN;
+        r2__tui_key(ev, what, (rune)(button == 3u ? 0u : button), mods);
+        ev->type = TUI_EV_MOUSE;
+        ev->x = x < 0 ? 0 : x;
+        ev->y = y < 0 ? 0 : y;
+        ev->clicks = 1;
     }
 
     static size_t r2__tui_parse(tui *t, const uint8_t *b, size_t len, int final, tui_event *ev);
@@ -1479,10 +1637,19 @@ extern "C"
     static size_t r2__tui_csi(tui *t, const uint8_t *b, size_t len, int final, tui_event *ev)
     {
         uint32_t p[4] = {0, 0, 0, 0};
-        int np = 0, have = 0, priv = 0;
-        size_t j = 2;
+        int np = 0, have = 0, priv = 0, sgr_mouse = len >= 3 && b[2] == '<';
+        size_t j = sgr_mouse ? 3 : 2;
         uint8_t f;
 
+        if (len >= 3 && b[2] == 'M')
+        {
+            /* old X10 mouse report: ESC [ M then three bytes, each 32 + a number */
+            if (len < 6)
+                return final ? len : 0u;
+            if (b[3] >= 32 && b[4] >= 33 && b[5] >= 33)
+                r2__tui_mouse_ev(ev, (uint32_t)(b[3] - 32), b[4] - 33, b[5] - 33, (b[3] & 3) == 3 && !(b[3] & 64));
+            return 6;
+        }
         if (len >= 3 && b[2] == '[')
         {
             /* Linux console F1-F5: ESC [ [ A..E */
@@ -1530,6 +1697,13 @@ extern "C"
             return j; /* broken: drop up to the stray byte */
         if (have)
             np++;
+        if (sgr_mouse && !priv)
+        {
+            /* SGR mouse report: ESC [ < b ; x ; y M (pressed / moved) or m (let go) */
+            if ((f == 'M' || f == 'm') && np == 3 && p[1] > 0 && p[2] > 0)
+                r2__tui_mouse_ev(ev, p[0], (int)p[1] - 1, (int)p[2] - 1, f == 'm');
+            return j + 1;
+        }
         if (priv)
             return j + 1;
 
@@ -1727,6 +1901,28 @@ extern "C"
     R2_TUI_DEF int tui_input_pending(const tui *t)
     {
         return t->in_len > 0;
+    }
+
+    R2_TUI_DEF int tui_timeout(const tui *t)
+    {
+        int best = -1;
+        if (t->in_len > 0)
+            best = (int)t->esc_ms;
+        if (t->flash_left)
+        {
+            uint32_t gone = t->now - t->flash_time;
+            int left = gone >= R2_TUI_FLASH_MS ? 0 : (int)(R2_TUI_FLASH_MS - gone);
+            if (best < 0 || left < best)
+                best = left;
+        }
+        if (t->chord)
+        {
+            uint32_t gone = t->now - t->chord_time;
+            int left = gone >= R2_TUI_PREFIX_MS ? 0 : (int)(R2_TUI_PREFIX_MS - gone);
+            if (best < 0 || left < best)
+                best = left;
+        }
+        return best;
     }
 
     R2_TUI_DEF int tui_poll(tui *t, tui_event *ev)
@@ -2495,6 +2691,25 @@ extern "C"
         t->compose_dirty = 1;
     }
 
+    R2_TUI_DEF void tui_set_mono(tui *t, int on)
+    {
+        t->mono = (uint8_t)(on != 0);
+        tui_set_theme(t, on ? &r2__tui_theme_mono : 0);
+        tui_invalidate(t); /* every cell goes out again, with or without colour */
+    }
+
+    R2_TUI_DEF void tui_set_mouse(tui *t, int on)
+    {
+        t->mouse_on = (uint8_t)(on != 0);
+        t->m_mode = 0;
+        t->m_slot = -1;
+    }
+
+    R2_TUI_DEF void tui_set_menu_flash(tui *t, int blinks)
+    {
+        t->flash_blinks = (uint8_t)(blinks < 0 ? 0 : blinks > 9 ? 9 : blinks);
+    }
+
     R2_TUI_DEF int tui_set_prefix(tui *t, const char *shortcut)
     {
         uint16_t key;
@@ -2682,7 +2897,7 @@ extern "C"
         /* A key or a chosen menu item may have changed things this run
            already declared or drew before handling it (menu items enabled,
            the status line, ...): run once more, so it all shows the new state. */
-        if ((ev && ev->type == TUI_EV_KEY) || chosen)
+        if ((ev && (ev->type == TUI_EV_KEY || ev->type == TUI_EV_MOUSE)) || chosen)
             w->dirty = 1;
         if (w->dead)
             r2__tui_finish_close(t, slot);
@@ -2707,6 +2922,31 @@ extern "C"
     R2_TUI_DEF void tui_use_key(tui *t)
     {
         t->ev_used = 1;
+    }
+
+    R2_TUI_DEF const tui_event *tui_mouse(tui *t)
+    {
+        return (t->cur_ev && !t->ev_used && t->cur_ev->type == TUI_EV_MOUSE) ? t->cur_ev : 0;
+    }
+
+    /* the left button was let go inside x, y, w, h (window coordinates, as
+       drawn) after going down inside it too: a click on a widget there */
+    static int r2__tui_clicked(tui *t, int x, int y, int w, int h)
+    {
+        const tui_event *ev = tui_mouse(t);
+        int x0 = x + t->org_x, y0 = y + t->org_y;
+        if (!ev || ev->key != TUI_MOUSE_UP || ev->ch != 0)
+            return 0;
+        return ev->x >= x0 && ev->x < x0 + w && ev->y >= y0 && ev->y < y0 + h && t->m_down_x >= x0 &&
+               t->m_down_x < x0 + w && t->m_down_y >= y0 && t->m_down_y < y0 + h;
+    }
+
+    /* the mouse event (any) is inside x, y, w, h */
+    static int r2__tui_mouse_in(tui *t, int x, int y, int w, int h)
+    {
+        const tui_event *ev = tui_mouse(t);
+        int x0 = x + t->org_x, y0 = y + t->org_y;
+        return ev && ev->x >= x0 && ev->x < x0 + w && ev->y >= y0 && ev->y < y0 + h;
     }
 
     R2_TUI_DEF int tui_focused(tui *t)
@@ -2870,6 +3110,9 @@ extern "C"
         R2__TUI_SYS_SEP2,
         R2__TUI_SYS_WINDOWS /* then one entry per window */
     };
+
+    /* the system menu's title on the bar */
+    static const char r2__tui_sys_title[] = "τ";
 
     static const char *const r2__tui_sys_label[] = {"~M~ove/Size", "~Z~oom", "M~i~nimize", "~N~ext", "~C~lose", 0,
                                                     "Dock ~L~eft", "Dock ~R~ight", "Dock ~B~ottom", "~F~loat", 0};
@@ -3094,16 +3337,37 @@ extern "C"
         t->menu_act = -1;
     }
 
-    static void r2__tui_menu_choose(tui *t)
+    /* close the menu and carry out its selected item */
+    static void r2__tui_menu_run(tui *t)
     {
         int m = t->menu_idx, sel = t->menu_sel;
+        t->flash_left = 0;
         if (sel < 0 || !r2__tui_selectable(t, m, sel))
+        {
+            r2__tui_menu_close(t);
             return;
+        }
         r2__tui_menu_close(t);
         if (m == 0)
             r2__tui_sys_do(t, sel);
         else
             r2__tui_activate(t, r2__tui_bar(t, 0)->menu[m - 1].first + sel);
+    }
+
+    /* The selected item was chosen: blink it so the user sees what ran,
+       then run it (tui_update finishes the blink). */
+    static void r2__tui_menu_choose(tui *t)
+    {
+        if (t->menu_sel < 0 || !r2__tui_selectable(t, t->menu_idx, t->menu_sel) || t->flash_left)
+            return;
+        if (!t->flash_blinks)
+        {
+            r2__tui_menu_run(t);
+            return;
+        }
+        t->flash_left = (uint8_t)(t->flash_blinks * 2u);
+        t->flash_time = t->now;
+        t->compose_dirty = 1;
     }
 
     /* menu whose title has hot letter c (0 is the system menu), or -1 */
@@ -3297,16 +3561,27 @@ extern "C"
     static void r2__tui_mb_ui(tui *t, tui_window *w, void *user)
     {
         uint32_t starts[16], lens[16];
-        int cw, ch, lines, i, nb = 0, order[4], x, total = 0;
+        int cw, ch, lines, i, nb = 0, order[4], bx[4], x, total = 0, chosen = -1;
         const tui_event *ev = tui_key(t);
         (void)user;
         tui_size(t, &cw, &ch);
         for (i = 0; i < 4; i++)
             if (t->mb_buttons & r2__tui_mb_flag[i])
                 order[nb++] = i;
+        /* where the buttons go, centred on the bottom line */
+        for (i = 0; i < nb; i++)
+            total += r2__tui_label_width(r2__tui_mb_label[order[i]]) + 4 + (i ? 2 : 0);
+        x = (cw - total) / 2;
+        for (i = 0; i < nb; i++)
+        {
+            int lw = r2__tui_label_width(r2__tui_mb_label[order[i]]);
+            bx[i] = x;
+            if (r2__tui_clicked(t, x, ch - 1, lw + 4, 1))
+                chosen = order[i];
+            x += lw + 6;
+        }
         if (ev)
         {
-            int chosen = -1;
             tui_use_key(t);
             if (ev->key == TUI_KEY_LEFT || (ev->key == TUI_KEY_TAB && (ev->mods & TUI_MOD_SHIFT)))
                 t->mb_focus = (uint8_t)((t->mb_focus + nb - 1) % nb);
@@ -3325,31 +3600,31 @@ extern "C"
                 for (i = 0; i < nb; i++)
                     if (r2__tui_hot(r2__tui_mb_label[order[i]]) == r2__tui_lower(ev->ch))
                         chosen = order[i];
-            if (chosen >= 0)
-            {
-                t->mb_result = r2__tui_mb_flag[chosen];
-                t->mb_state = R2__TUI_MB_ANSWERED;
-                if (t->mb_owner >= 0 && t->win[t->mb_owner].used)
-                    t->win[t->mb_owner].dirty = 1;
-                tui_window_close(t, w);
-                return;
-            }
+        }
+        if (chosen >= 0)
+        {
+            t->mb_result = r2__tui_mb_flag[chosen];
+            t->mb_state = R2__TUI_MB_ANSWERED;
+            if (t->mb_owner >= 0 && t->win[t->mb_owner].used)
+                t->win[t->mb_owner].dirty = 1;
+            tui_window_close(t, w);
+            return;
         }
         lines = r2__tui_wrap(t->mb_text, cw - 2, starts, lens, 16);
         for (i = 0; i < lines; i++)
             tui_text(t, 1, i, s8_from_bytes(t->mb_text + starts[i], lens[i]), TUI_DEFAULT);
         for (i = 0; i < nb; i++)
-            total += r2__tui_label_width(r2__tui_mb_label[order[i]]) + 4 + (i ? 2 : 0);
-        x = (cw - total) / 2;
-        for (i = 0; i < nb; i++)
         {
             const char *label = r2__tui_mb_label[order[i]];
             int lw = r2__tui_label_width(label);
             tui_style s = i == t->mb_focus ? t->theme->button_focus : t->theme->button;
+            x = bx[i];
             tui_fill(t, (tui_rect){x, ch - 1, lw + 4, 1}, ' ', s);
             tui_text(t, x, ch - 1, S8("["), s);
             tui_text(t, x + lw + 3, ch - 1, S8("]"), s);
-            r2__tui_rec_label(t, x + 2, ch - 1, label, s, t->theme->button_hot);
+            r2__tui_rec_label(t, x + 2, ch - 1, label, s,
+                              TUI_STYLE(TUI_STYLE_FG(t->theme->button_hot), TUI_STYLE_BG(t->theme->button_hot),
+                                        TUI_STYLE_ATTR(s) | TUI_STYLE_ATTR(t->theme->button_hot)));
             if (i == t->mb_focus)
                 tui_cursor(t, x + 2, ch - 1);
             x += lw + 6;
@@ -3482,6 +3757,27 @@ extern "C"
             return 0;
         tui_use_key(t);
         return 1;
+    }
+
+    /* the mouse on a widget at x, y, w, h: pressing focuses it; 1 for a click (pressed and let go on it) */
+    static int r2__tui_wmouse(tui *t, uint32_t id, uint8_t kind, int x, int y, int w, int h)
+    {
+        const tui_event *ev = tui_mouse(t);
+        if (!ev || ev->ch != 0 || !r2__tui_mouse_in(t, x, y, w, h))
+            return 0;
+        if (ev->key == TUI_MOUSE_DOWN)
+        {
+            r2__tui_wfocus(t, id, kind);
+            tui_use_key(t);
+            return 0;
+        }
+        if (r2__tui_clicked(t, x, y, w, h))
+        {
+            r2__tui_wfocus(t, id, kind);
+            tui_use_key(t);
+            return 1;
+        }
+        return 0;
     }
 
     static tui_wstate *r2__tui_state(tui *t, uint32_t id)
@@ -3627,12 +3923,15 @@ extern "C"
             r2__tui_wfocus(t, id, R2__TUI_W_BUTTON);
         }
         r2__tui_place(t, lw + 4, 1, &x, &y);
+        if (r2__tui_wmouse(t, id, R2__TUI_W_BUTTON, x, y, lw + 4, 1))
+            pressed = 1;
         s = focused ? t->theme->button_focus : t->theme->button;
         tui_fill(t, (tui_rect){x, y, lw + 4, 1}, ' ', s);
         tui_text(t, x, y, S8("["), s);
         tui_text(t, x + lw + 3, y, S8("]"), s);
         r2__tui_rec_label(t, x + 2, y, label, s,
-                          TUI_STYLE(TUI_STYLE_FG(t->theme->button_hot), TUI_STYLE_BG(s), 0));
+                          TUI_STYLE(TUI_STYLE_FG(t->theme->button_hot), TUI_STYLE_BG(s),
+                                    TUI_STYLE_ATTR(s) | TUI_STYLE_ATTR(t->theme->button_hot)));
         return pressed;
     }
 
@@ -3666,9 +3965,11 @@ extern "C"
             hit = 1;
             r2__tui_wfocus(t, id, R2__TUI_W_CHECK);
         }
+        r2__tui_place(t, r2__tui_label_width(label) + 4, 1, &x, &y);
+        if (r2__tui_wmouse(t, id, R2__TUI_W_CHECK, x, y, r2__tui_label_width(label) + 4, 1))
+            hit = 1;
         if (hit)
             *value = !*value;
-        r2__tui_place(t, r2__tui_label_width(label) + 4, 1, &x, &y);
         r2__tui_mark_label(t, x, y, "[]", *value ? 'X' : ' ', label, focused);
         return hit;
     }
@@ -3689,10 +3990,12 @@ extern "C"
             hit = 1;
             r2__tui_wfocus(t, id, R2__TUI_W_RADIO);
         }
+        r2__tui_place(t, r2__tui_label_width(label) + 4, 1, &x, &y);
+        if (r2__tui_wmouse(t, id, R2__TUI_W_RADIO, x, y, r2__tui_label_width(label) + 4, 1))
+            hit = 1;
         hit = hit && *value != option;
         if (hit)
             *value = option;
-        r2__tui_place(t, r2__tui_label_width(label) + 4, 1, &x, &y);
         r2__tui_mark_label(t, x, y, "()", *value == option ? 0x2022 : ' ', label, focused);
         return hit;
     }
@@ -3839,6 +4142,7 @@ extern "C"
         if (start > end)
             start = end;
         r2__tui_place(t, w, 1, &x, &y);
+        r2__tui_wmouse(t, id, R2__TUI_W_TEXT, x, y, w, 1); /* a press in the field focuses it */
         s = focused ? t->theme->input_focus : t->theme->input;
         tui_fill(t, (tui_rect){x, y, w, 1}, ' ', s);
         if (end > start)
@@ -3855,14 +4159,40 @@ extern "C"
         int focused = r2__tui_wreg(t, id, R2__TUI_W_LIST);
         tui_wstate *st = r2__tui_state(t, id);
         const tui_event *ev = tui_key(t);
-        int x, y, i, sel = *selected, bar = count > h, tw;
+        int x, y, i, sel = *selected, bar, tw, wheel = 0;
         unsigned res = 0;
+        const tui_event *mev;
         if (w < 3)
             w = 3;
         if (h < 1)
             h = 1;
+        bar = count > h;
+        r2__tui_place(t, w, h, &x, &y);
         if (r2__tui_hot_hit(t, label))
             r2__tui_wfocus(t, id, R2__TUI_W_LIST);
+        /* the mouse: press or drag on an item selects it, a double click submits, the wheel scrolls */
+        mev = tui_mouse(t);
+        if (mev && count > 0 && r2__tui_mouse_in(t, x, y, w, h))
+        {
+            if (mev->key == TUI_MOUSE_WHEEL_UP || mev->key == TUI_MOUSE_WHEEL_DOWN)
+            {
+                st->a += mev->key == TUI_MOUSE_WHEEL_UP ? -3 : 3;
+                wheel = 1;
+                tui_use_key(t);
+            }
+            else if (mev->ch == 0 && (mev->key == TUI_MOUSE_DOWN || mev->key == TUI_MOUSE_DRAG))
+            {
+                int row = mev->y - (y + t->org_y);
+                if (st->a + row < count)
+                {
+                    sel = st->a + row;
+                    if (mev->key == TUI_MOUSE_DOWN && mev->clicks == 2)
+                        res |= TUI_SUBMIT;
+                }
+                r2__tui_wfocus(t, id, R2__TUI_W_LIST);
+                tui_use_key(t);
+            }
+        }
         if (focused && ev && count > 0)
         {
             int used = 1;
@@ -3910,16 +4240,15 @@ extern "C"
             *selected = sel;
             res |= TUI_CHANGED;
         }
-        /* keep the selection in view */
-        if (sel < st->a)
+        /* keep the selection in view (unless the wheel just scrolled away from it) */
+        if (!wheel && sel < st->a)
             st->a = sel;
-        if (sel >= st->a + h)
+        if (!wheel && sel >= st->a + h)
             st->a = sel - h + 1;
         if (st->a > (count > h ? count - h : 0))
             st->a = count > h ? count - h : 0;
         if (st->a < 0)
             st->a = 0;
-        r2__tui_place(t, w, h, &x, &y);
         tui_fill(t, (tui_rect){x, y, w, h}, ' ', t->theme->list);
         tw = w - 2 - (bar ? 1 : 0);
         for (i = 0; i < h && st->a + i < count; i++)
@@ -3952,8 +4281,18 @@ extern "C"
         int max = content_h > h ? content_h - h : 0, x, y;
         if (t->sv_on)
             return; /* no nesting */
+        r2__tui_place(t, w, h, &x, &y);
         if (r2__tui_hot_hit(t, label))
             r2__tui_wfocus(t, id, R2__TUI_W_SCROLL);
+        {
+            const tui_event *mev = tui_mouse(t);
+            if (mev && (mev->key == TUI_MOUSE_WHEEL_UP || mev->key == TUI_MOUSE_WHEEL_DOWN) &&
+                r2__tui_mouse_in(t, x, y, w, h))
+            {
+                st->a += mev->key == TUI_MOUSE_WHEEL_UP ? -3 : 3;
+                tui_use_key(t);
+            }
+        }
         if (focused && ev)
         {
             int used = 1, page = h - 1 > 0 ? h - 1 : 1;
@@ -3978,7 +4317,6 @@ extern "C"
             st->a = max;
         if (st->a < 0)
             st->a = 0;
-        r2__tui_place(t, w, h, &x, &y);
         t->sv_on = 1;
         t->sv_x = x;
         t->sv_y = y;
@@ -4649,6 +4987,43 @@ extern "C"
         }
     }
 
+    /* where the open menu is on screen (frame included) */
+    static tui_rect r2__tui_menu_rect(const tui *t)
+    {
+        const tui_menubar *bar = r2__tui_bar(t, 0);
+        int count = r2__tui_menu_count(t, t->menu_idx), i, width = 0, key_w = 0;
+        tui_rect r;
+        for (i = 0; i < count; i++)
+        {
+            const char *label = r2__tui_item_label(t, t->menu_idx, i);
+            const char *key = 0;
+            char kbuf[32];
+            int lw = label ? r2__tui_label_width(label) : 0;
+            if (t->menu_idx == 0 && i >= R2__TUI_SYS_WINDOWS)
+                lw += 2;
+            if (t->menu_idx == 0 && i < R2__TUI_SYS_WINDOWS)
+                key = r2__tui_sys_key(t, i, kbuf, sizeof(kbuf));
+            else if (t->menu_idx > 0)
+            {
+                const tui_item_rec *it = &bar->item[bar->menu[t->menu_idx - 1].first + i];
+                key = it->shortcut == R2__TUI_SEP ? 0 : bar->text + it->shortcut;
+            }
+            if (lw > width)
+                width = lw;
+            if (key && r2__tui_label_width(key) > key_w)
+                key_w = r2__tui_label_width(key);
+        }
+        r.w = width + (key_w ? key_w + 3 : 0) + 6;
+        r.h = count + 2;
+        r.x = t->menu_x[t->menu_idx] - 1;
+        if (r.x + r.w > t->cols)
+            r.x = t->cols - r.w;
+        if (r.x < 0)
+            r.x = 0;
+        r.y = 1;
+        return r;
+    }
+
     static void r2__tui_draw_menus(tui *t)
     {
         const tui_theme *th = t->theme;
@@ -4658,7 +5033,7 @@ extern "C"
         tui_draw_fill(t, (tui_rect){0, 0, t->cols, 1}, ' ', th->menu);
         for (m = 0; m < n; m++)
         {
-            const char *title = m == 0 ? "τ" : bar->text + bar->menu[m - 1].title;
+            const char *title = m == 0 ? r2__tui_sys_title : bar->text + bar->menu[m - 1].title;
             int sel = t->menu_open && t->menu_idx == m;
             tui_style s = modal ? th->menu_disabled : sel ? th->menu_sel : th->menu;
             tui_style h = modal ? th->menu_disabled : sel ? th->menu_sel_hot : th->menu_hot;
@@ -4673,45 +5048,18 @@ extern "C"
             return;
         /* the open menu */
         {
-            int count = r2__tui_menu_count(t, t->menu_idx), i, width = 0, key_w = 0;
+            int count = r2__tui_menu_count(t, t->menu_idx), i;
             int slots[R2__TUI_SLOTS];
-            tui_rect r;
+            tui_rect r = r2__tui_menu_rect(t);
             r2__tui_sys_count(t, slots);
-            for (i = 0; i < count; i++)
-            {
-                const char *label = r2__tui_item_label(t, t->menu_idx, i);
-                const char *key = 0;
-                char kbuf[32];
-                int lw = label ? r2__tui_label_width(label) : 0;
-                if (t->menu_idx == 0 && i >= R2__TUI_SYS_WINDOWS)
-                    lw += 2;
-                if (t->menu_idx == 0 && i < R2__TUI_SYS_WINDOWS)
-                    key = r2__tui_sys_key(t, i, kbuf, sizeof(kbuf));
-                else if (t->menu_idx > 0)
-                {
-                    const tui_item_rec *it = &bar->item[bar->menu[t->menu_idx - 1].first + i];
-                    key = it->shortcut == R2__TUI_SEP ? 0 : bar->text + it->shortcut;
-                }
-                if (lw > width)
-                    width = lw;
-                if (key && r2__tui_label_width(key) > key_w)
-                    key_w = r2__tui_label_width(key);
-            }
-            r.w = width + (key_w ? key_w + 3 : 0) + 6;
-            r.h = count + 2;
-            r.x = t->menu_x[t->menu_idx] - 1;
-            if (r.x + r.w > t->cols)
-                r.x = t->cols - r.w;
-            if (r.x < 0)
-                r.x = 0;
-            r.y = 1;
             tui_draw_fill(t, r, ' ', th->menu);
             tui_draw_box(t, r, th->menu, TUI_BOX_SINGLE);
             for (i = 0; i < count; i++)
             {
                 const char *label = r2__tui_item_label(t, t->menu_idx, i);
                 int y = r.y + 1 + i;
-                int sel = i == t->menu_sel;
+                /* blinking: unselected on the even halves (it starts off, ends on) */
+                int sel = i == t->menu_sel && !(t->flash_left && !(t->flash_left & 1u));
                 int ok = r2__tui_selectable(t, t->menu_idx, i);
                 int checked = 0;
                 const char *key = 0;
@@ -4802,6 +5150,348 @@ extern "C"
         t->compose_dirty = 0;
     }
 
+    /* ---------------- the mouse ---------------- */
+
+    enum
+    {
+        R2__TUI_DRAG_NONE,
+        R2__TUI_DRAG_SWALLOW, /* the press did its job: ignore the rest of it */
+        R2__TUI_DRAG_MENU,
+        R2__TUI_DRAG_MOVE,
+        R2__TUI_DRAG_SIZE,
+        R2__TUI_DRAG_CLIENT /* the window gets all of it, until let go */
+    };
+
+    /* the menu title at column x of the bar (0 is the system menu), or -1 */
+    static int r2__tui_title_at(const tui *t, int x)
+    {
+        const tui_menubar *bar = r2__tui_bar(t, 0);
+        int m, cx = 1, n = 1 + bar->nmenus;
+        for (m = 0; m < n; m++)
+        {
+            int w = r2__tui_label_width(m == 0 ? r2__tui_sys_title : bar->text + bar->menu[m - 1].title) + 2;
+            if (x >= cx && x < cx + w)
+                return m;
+            cx += w;
+        }
+        return -1;
+    }
+
+    static int r2__tui_in_rect(tui_rect r, int x, int y)
+    {
+        return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+    }
+
+    /* the item of the open menu at x, y (separators count), or -1 */
+    static int r2__tui_item_at(const tui *t, int x, int y)
+    {
+        tui_rect r;
+        if (!t->menu_open)
+            return -1;
+        r = r2__tui_menu_rect(t);
+        if (x <= r.x || x >= r.x + r.w - 1 || y <= r.y || y >= r.y + r.h - 1)
+            return -1;
+        return y - r.y - 1;
+    }
+
+    /* The pointer on the bar or an open menu. Both ways work: click a
+       title to open it and click an item, or press on a title, drag down
+       and let go on an item. */
+    static void r2__tui_menu_mouse(tui *t, const tui_event *ev)
+    {
+        int title = ev->y == 0 ? r2__tui_title_at(t, ev->x) : -1;
+        int item = r2__tui_item_at(t, ev->x, ev->y);
+        int in_menu = t->menu_open && r2__tui_in_rect(r2__tui_menu_rect(t), ev->x, ev->y);
+        if (r2__tui_modal(t) >= 0)
+        {
+            t->m_mode = R2__TUI_DRAG_SWALLOW; /* the menus are off while a modal box is up */
+            return;
+        }
+        switch (ev->key)
+        {
+        case TUI_MOUSE_DOWN:
+            t->m_mode = R2__TUI_DRAG_SWALLOW;
+            if (ev->ch != 0)
+                return;
+            if (title >= 0)
+            {
+                if (t->menu_open && t->menu_idx == title)
+                {
+                    r2__tui_menu_close(t);
+                    return;
+                }
+                r2__tui_menu_open(t, title);
+                t->menu_sel = -1; /* nothing is selected until the pointer is on an item */
+                t->m_left_title = 0;
+                t->m_mode = R2__TUI_DRAG_MENU;
+                return;
+            }
+            if (item >= 0)
+            {
+                t->menu_sel = r2__tui_selectable(t, t->menu_idx, item) ? item : -1;
+                t->m_left_title = 1;
+                t->m_mode = R2__TUI_DRAG_MENU;
+                t->compose_dirty = 1;
+                return;
+            }
+            if (!in_menu)
+                r2__tui_menu_close(t); /* a click anywhere else closes it, and does nothing more */
+            return;
+        case TUI_MOUSE_DRAG:
+            if (title >= 0 && title != t->menu_idx)
+            {
+                r2__tui_menu_open(t, title);
+                t->menu_sel = -1;
+                return;
+            }
+            if (title < 0)
+                t->m_left_title = 1;
+            {
+                int sel = item >= 0 && r2__tui_selectable(t, t->menu_idx, item) ? item : -1;
+                if (title < 0 && sel != t->menu_sel)
+                {
+                    t->menu_sel = sel;
+                    t->compose_dirty = 1;
+                }
+            }
+            return;
+        case TUI_MOUSE_UP:
+            t->m_mode = R2__TUI_DRAG_NONE;
+            if (!t->menu_open)
+                return;
+            if (item >= 0 && r2__tui_selectable(t, t->menu_idx, item))
+            {
+                t->menu_sel = item;
+                r2__tui_menu_choose(t);
+                return;
+            }
+            if (in_menu || (title >= 0 && !t->m_left_title))
+                return; /* let go on the title it opened (a click), or on a disabled item: stays open */
+            r2__tui_menu_close(t);
+            return;
+        default:
+            return;
+        }
+    }
+
+    /* the window drawn at x, y (the topmost), or -1 */
+    static int r2__tui_window_at(const tui *t, int x, int y)
+    {
+        int i;
+        for (i = (int)t->nz - 1; i >= 0; i--)
+        {
+            const tui_window *w = &t->win[t->z[i]];
+            if (w->used && !w->hidden && r2__tui_in_rect(w->frame, x, y))
+                return t->z[i];
+        }
+        for (i = 2; i < R2__TUI_SLOTS; i++)
+        {
+            const tui_window *w = &t->win[i];
+            if (w->used && w->dock && !w->hidden && r2__tui_in_rect(w->frame, x, y))
+                return i;
+        }
+        return -1;
+    }
+
+    /* run slot's controller for a mouse event, in its inside coordinates */
+    static void r2__tui_mouse_to(tui *t, int slot, const tui_event *ev)
+    {
+        tui_rect c = r2__tui_client(t, slot);
+        tui_event in = *ev;
+        in.x -= c.x;
+        in.y -= c.y;
+        if (ev->key == TUI_MOUSE_DOWN)
+        {
+            t->m_down_x = in.x;
+            t->m_down_y = in.y;
+        }
+        r2__tui_run(t, slot, &in);
+    }
+
+    /* a zoomed window being moved or sized by hand stops being zoomed */
+    static void r2__tui_unzoom(tui *t, tui_window *w, int keep_size)
+    {
+        if (!w->zoomed)
+            return;
+        w->zoomed = 0;
+        if (!keep_size)
+            w->rect = w->saved;
+        t->layout_dirty = 1;
+    }
+
+    static void r2__tui_mouse(tui *t, const tui_event *in)
+    {
+        int modal = r2__tui_modal(t), slot, movable;
+        tui_event e = *in;
+        const tui_event *ev = &e;
+        tui_window *w;
+        tui_rect f;
+        if (!t->mouse_on)
+            return;
+        if (e.key == TUI_MOUSE_DOWN)
+        {
+            if (e.x == t->m_click_x && e.y == t->m_click_y && (uint32_t)(t->now - t->m_click_time) < R2_TUI_CLICK_MS &&
+                t->m_clicks < 3)
+                t->m_clicks++;
+            else
+                t->m_clicks = 1;
+            t->m_click_x = e.x;
+            t->m_click_y = e.y;
+            t->m_click_time = t->now;
+            e.clicks = t->m_clicks;
+        }
+
+        /* the wheel goes to whatever is under the pointer, without focusing it */
+        if (e.key == TUI_MOUSE_WHEEL_UP || e.key == TUI_MOUSE_WHEEL_DOWN)
+        {
+            if (t->menu_open || t->pal_open || t->moving || t->m_mode == R2__TUI_DRAG_MOVE ||
+                t->m_mode == R2__TUI_DRAG_SIZE || e.y == 0 || e.y >= t->rows - 1)
+                return;
+            slot = r2__tui_window_at(t, e.x, e.y);
+            if (slot < 0)
+                slot = t->win[R2__TUI_DESKTOP].used ? R2__TUI_DESKTOP : -1;
+            if (slot >= 0 && (modal < 0 || slot == modal) && r2__tui_in_rect(r2__tui_client(t, slot), e.x, e.y))
+                r2__tui_mouse_to(t, slot, ev);
+            return;
+        }
+
+        /* dragging or letting go: whatever the press started */
+        if (e.key != TUI_MOUSE_DOWN)
+        {
+            switch (t->m_mode)
+            {
+            case R2__TUI_DRAG_MENU:
+                r2__tui_menu_mouse(t, ev);
+                return;
+            case R2__TUI_DRAG_MOVE:
+            case R2__TUI_DRAG_SIZE:
+                if (t->m_slot >= 0 && t->win[t->m_slot].used)
+                {
+                    w = &t->win[t->m_slot];
+                    if (t->m_mode == R2__TUI_DRAG_MOVE)
+                    {
+                        w->rect.x = e.x - t->m_dx;
+                        w->rect.y = e.y - t->m_dy;
+                    }
+                    else
+                    {
+                        w->rect.w = e.x - w->rect.x + 1 < 12 ? 12 : e.x - w->rect.x + 1;
+                        w->rect.h = e.y - w->rect.y + 1 < 3 ? 3 : e.y - w->rect.y + 1;
+                    }
+                    t->layout_dirty = 1; /* layout keeps it inside the work area */
+                }
+                break;
+            case R2__TUI_DRAG_CLIENT:
+                if (t->m_slot >= 0 && t->win[t->m_slot].used)
+                    r2__tui_mouse_to(t, t->m_slot, ev);
+                break;
+            default:
+                break;
+            }
+            if (e.key == TUI_MOUSE_UP)
+            {
+                t->m_mode = R2__TUI_DRAG_NONE;
+                t->m_slot = -1;
+                t->compose_dirty = 1;
+            }
+            return;
+        }
+
+        /* a button went down */
+        if (t->m_mode == R2__TUI_DRAG_CLIENT && t->m_slot >= 0 && t->win[t->m_slot].used)
+        {
+            r2__tui_mouse_to(t, t->m_slot, ev); /* another button while one is held */
+            return;
+        }
+        if (t->m_mode != R2__TUI_DRAG_NONE && t->m_mode != R2__TUI_DRAG_SWALLOW)
+            return;
+        t->m_mode = R2__TUI_DRAG_SWALLOW;
+        t->m_slot = -1;
+        if (t->pal_open)
+        {
+            r2__tui_pal_close(t);
+            return;
+        }
+        if (t->moving)
+        {
+            t->moving = 0; /* a click accepts the keyboard move / size */
+            t->compose_dirty = 1;
+        }
+        if (e.y == 0 || t->menu_open)
+        {
+            r2__tui_menu_mouse(t, ev);
+            return;
+        }
+        if (e.y >= t->rows - 1)
+            return; /* the status line */
+        slot = r2__tui_window_at(t, e.x, e.y);
+        if (modal >= 0 && slot != modal)
+            return; /* a modal box is up: only it can be clicked */
+        if (slot < 0)
+        {
+            if (t->win[R2__TUI_DESKTOP].used)
+            {
+                t->m_mode = R2__TUI_DRAG_CLIENT;
+                t->m_slot = R2__TUI_DESKTOP;
+                r2__tui_mouse_to(t, R2__TUI_DESKTOP, ev);
+            }
+            return;
+        }
+        w = &t->win[slot];
+        f = w->frame;
+        movable = slot >= 2 && !w->dock && !(w->flags & (TUI_WIN_MODAL | TUI_WIN_DIALOG));
+        t->m_slot = slot;
+
+        /* the title bar: the close box, double click to zoom, drag to move
+           (a window can be dragged by its title without activating it first) */
+        if (e.ch == 0 && e.y == f.y)
+        {
+            if (slot == t->focus && slot >= 2 && f.w >= 8 && !(w->flags & TUI_WIN_NO_CLOSE) && e.x >= f.x + 2 &&
+                e.x <= f.x + 4)
+            {
+                r2__tui_request_close(t);
+                return;
+            }
+            r2__tui_focus(t, slot);
+            if (e.clicks == 2 && movable && !(w->flags & TUI_WIN_NO_RESIZE))
+            {
+                r2__tui_zoom(t);
+                return;
+            }
+            if (movable)
+            {
+                r2__tui_unzoom(t, w, 0);
+                t->m_dx = e.x - w->rect.x;
+                if (t->m_dx >= w->rect.w)
+                    t->m_dx = w->rect.w - 1;
+                if (t->m_dx < 0)
+                    t->m_dx = 0;
+                t->m_dy = 0;
+                t->m_mode = R2__TUI_DRAG_MOVE;
+                t->compose_dirty = 1;
+            }
+            return;
+        }
+        /* the first click in a window only activates it */
+        if (slot != t->focus)
+        {
+            r2__tui_focus(t, slot);
+            return;
+        }
+        /* the bottom right corner sizes it */
+        if (e.ch == 0 && e.x == f.x + f.w - 1 && e.y == f.y + f.h - 1 && movable && !(w->flags & TUI_WIN_NO_RESIZE))
+        {
+            r2__tui_unzoom(t, w, 1);
+            t->m_mode = R2__TUI_DRAG_SIZE;
+            return;
+        }
+        if (r2__tui_in_rect(r2__tui_client(t, slot), e.x, e.y))
+        {
+            t->m_mode = R2__TUI_DRAG_CLIENT;
+            r2__tui_mouse_to(t, slot, ev);
+        }
+    }
+
     /* ---------------- input routing ---------------- */
 
     static int r2__tui_key_is(const tui_event *ev, uint16_t key, uint8_t mods)
@@ -4887,6 +5577,12 @@ extern "C"
             while (cols > 0 && rows > 1 && (uint32_t)cols > t->cap_cells / (uint32_t)rows)
                 rows--;
             tui_resize(t, cols, rows);
+            t->m_mode = R2__TUI_DRAG_NONE;
+            return;
+        }
+        if (ev->type == TUI_EV_MOUSE)
+        {
+            r2__tui_mouse(t, ev);
             return;
         }
         if (ev->type != TUI_EV_KEY)
@@ -5039,7 +5735,23 @@ extern "C"
            paste, typing ahead) behave exactly like keys typed one by one,
            e.g. a key that opens a dialog, then keys for the dialog. */
         r2__tui_settle(t);
-        while (tui_poll(t, &ev))
+        /* a chosen menu item blinks: one half per R2_TUI_FLASH_MS, then it
+           runs. Input waits in the queue until it has. */
+        if (t->flash_left)
+        {
+            if ((uint32_t)(now_ms - t->flash_time) >= R2_TUI_FLASH_MS)
+            {
+                t->flash_left--;
+                t->flash_time = now_ms;
+                t->compose_dirty = 1;
+                if (!t->flash_left)
+                {
+                    r2__tui_menu_run(t);
+                    r2__tui_settle(t);
+                }
+            }
+        }
+        while (!t->flash_left && tui_poll(t, &ev))
         {
             r2__tui_handle(t, &ev);
             r2__tui_settle(t);
