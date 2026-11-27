@@ -280,6 +280,10 @@ extern "C"
 #ifndef R2_TUI_FLASH_MS
 #define R2_TUI_FLASH_MS 35
 #endif
+/* drawn in the active window's bottom right corner when the mouse can size it */
+#ifndef R2_TUI_SIZE_GRIP
+#define R2_TUI_SIZE_GRIP 0x25A1 /* □ */
+#endif
 /* clicks closer together than this (and on the same cell) count as a double click */
 #ifndef R2_TUI_CLICK_MS
 #define R2_TUI_CLICK_MS 400
@@ -644,7 +648,7 @@ extern "C"
     With tui_set_mouse on: click a menu title and then an item, or press on
     the title, drag and let go on the item. The first click in a window
     only activates it; drag the title to move, double click it to zoom,
-    [■] closes, the bottom right corner sizes. Buttons, checkboxes, radios,
+    [■] closes, the bottom right corner (□) sizes. Buttons, checkboxes, radios,
     lists and text fields take clicks; lists and scroll views the wheel.
     Everything else reaches the window's controller through tui_mouse. */
 
@@ -4926,6 +4930,10 @@ extern "C"
         }
         if (w->number && f.w >= 8)
             tui_draw_rune(t, f.x + f.w - 4, f.y, (rune)('0' + w->number), fs);
+        /* the size box: on the active window, where the mouse can drag it (as the mouse code allows) */
+        if (active && t->mouse_on && slot >= 2 && !w->dock &&
+            !(w->flags & (TUI_WIN_MODAL | TUI_WIN_DIALOG | TUI_WIN_NO_RESIZE)))
+            tui_draw_rune(t, f.x + f.w - 1, f.y + f.h - 1, R2_TUI_SIZE_GRIP, fs);
         if (w->overflow)
             tui_draw_rune(t, f.x + f.w - 2, f.y + f.h - 1, '!', TUI_STYLE(TUI_BRIGHT_RED, TUI_STYLE_BG(fs), TUI_BOLD));
     }
