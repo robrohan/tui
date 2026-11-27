@@ -27,8 +27,8 @@ tui [--mono] [--mouse]
   - Programs that ask for the mouse (vim, htop) get it instead.
   - The wheel scrolls full-screen programs such as `less`.
 
-The look and feel follow the Apple II Human Interface Guidelines; see
-[docs/style-guide.md](docs/style-guide.md).
+The look and feel follow the Apple II Human Interface Guidelines as best
+we can.
 
 ![screenshot 1](docs/shot1.png)
 
